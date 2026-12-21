@@ -2,8 +2,8 @@ apiVersion: v2
 name: hass2ch
 description: A Helm chart for hass2ch
 type: application
-version: 0.1.2
-appVersion: "0.1.3"
+version: 0.1.3
+appVersion: "0.1.4"
 keywords:
   - home-assistant
   - clickhouse

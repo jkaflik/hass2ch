@@ -243,8 +243,8 @@ func loadRecorderWindow(
 	for rows.Next() {
 		var (
 			stateID         int64
-			entityID        string
-			state           string
+			entityID        *string
+			state           *string
 			oldState        *string
 			lastChangedTS   *float64
 			lastUpdatedTS   float64
@@ -271,10 +271,19 @@ func loadRecorderWindow(
 			return fmt.Errorf("scan recorder row in window %s..%s: %w", formatEpochMillis(w.StartMs), formatEpochMillis(w.EndMs), err)
 		}
 
+		if state == nil {
+			skippedReasons["missing_new_state"]++
+			continue
+		}
+		entityIDValue := ""
+		if entityID != nil {
+			entityIDValue = *entityID
+		}
+
 		row := recorderRow{
 			StateID:          stateID,
-			EntityID:         entityID,
-			State:            state,
+			EntityID:         entityIDValue,
+			State:            *state,
 			OldState:         oldState,
 			LastChangedTS:    lastChangedTS,
 			LastUpdatedTS:    lastUpdatedTS,

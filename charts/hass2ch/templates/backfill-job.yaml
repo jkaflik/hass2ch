@@ -1,5 +1,5 @@
 {{- if .Values.backfill.enabled }}
-{{- $hashInput := printf "%s|%s|%s|%s|%s|%s" (default "" .Values.backfill.from) (default "" .Values.backfill.to) (default "" .Values.backfill.runID) (toString .Values.backfill.dryRun) (default "" .Values.backfill.window) (toString .Values.backfill.batchSize) }}
+{{- $hashInput := printf "%s|%s|%s|%s|%s|%s|%s|%s" (default "" .Values.backfill.from) (default "" .Values.backfill.to) (default "" .Values.backfill.runID) (toString .Values.backfill.dryRun) (default "" .Values.backfill.window) (toString .Values.backfill.batchSize) (toString .Values.backfill.maxWindows) (default "" .Values.image.tag) }}
 {{- $hash := sha256sum $hashInput | trunc 8 }}
 apiVersion: batch/v1
 kind: Job
