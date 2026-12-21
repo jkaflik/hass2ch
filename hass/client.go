@@ -5,11 +5,19 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goccy/go-json"
 	"github.com/gorilla/websocket"
 	"github.com/rs/zerolog/log"
+
+	"github.com/jkaflik/hass2ch/internal/metrics"
+)
+
+const (
+	authTimeout       = 30 * time.Second
+	healthGracePeriod = 90 * time.Second
 )
 
 // Client is a websocket API client for Home Assistant
@@ -23,14 +31,19 @@ type Client struct {
 	activeReceivers    map[int]chan interface{}
 	activeReceiversMtx sync.Mutex
 
+	connMu                       sync.Mutex
 	conn                         *websocket.Conn
-	isAuthenticated              bool
+	isAuthenticated              atomic.Bool
+	closed                       atomic.Bool
+	lastConnectedAt              atomic.Int64
 	receiverBufferSize           int
 	subscribeEventsResultTimeout time.Duration
 
 	// Reconnection settings
 	reconnectMu            sync.Mutex
 	isReconnecting         bool
+	reconnectPending       bool
+	authCh                 chan error
 	subscriptions          []subscriptionInfo
 	reconnectInterval      time.Duration
 	maxReconnectInterval   time.Duration
@@ -44,16 +57,83 @@ type subscriptionInfo struct {
 }
 
 func (c *Client) WaitAuthenticated(ctx context.Context) error {
-	for !c.isAuthenticated {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			time.Sleep(100 * time.Millisecond)
-		}
+	c.reconnectMu.Lock()
+	authCh := c.authCh
+	c.reconnectMu.Unlock()
+
+	if authCh == nil {
+		return fmt.Errorf("not connected to Home Assistant")
 	}
 
-	return nil
+	timer := time.NewTimer(authTimeout)
+	defer timer.Stop()
+
+	select {
+	case err := <-authCh:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return fmt.Errorf("timeout waiting for Home Assistant authentication")
+	}
+}
+
+// IsConnected reports whether the client currently has an authenticated Home Assistant connection.
+func (c *Client) IsConnected() bool {
+	return c.isAuthenticated.Load()
+}
+
+// IsHealthy reports whether the client is connected, or disconnected only briefly
+// (so short Home Assistant restarts do not immediately mark the pod unhealthy).
+func (c *Client) IsHealthy() bool {
+	if c.isAuthenticated.Load() {
+		return true
+	}
+	last := c.lastConnectedAt.Load()
+	return last > 0 && time.Since(time.Unix(0, last)) < healthGracePeriod
+}
+
+func (c *Client) getConn() *websocket.Conn {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	return c.conn
+}
+
+func (c *Client) setConn(conn *websocket.Conn) {
+	c.connMu.Lock()
+	c.conn = conn
+	c.connMu.Unlock()
+}
+
+// takeConn clears and returns the current connection if it matches expected (or any when expected == nil).
+func (c *Client) takeConn(expected *websocket.Conn) *websocket.Conn {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	if c.conn == nil || (expected != nil && c.conn != expected) {
+		return nil
+	}
+	conn := c.conn
+	c.conn = nil
+	return conn
+}
+
+func (c *Client) signalAuth(err error) {
+	c.reconnectMu.Lock()
+	authCh := c.authCh
+	c.reconnectMu.Unlock()
+	if authCh == nil {
+		return
+	}
+	select {
+	case authCh <- err:
+	default:
+	}
+}
+
+func (c *Client) reconnecting() bool {
+	c.reconnectMu.Lock()
+	defer c.reconnectMu.Unlock()
+	return c.isReconnecting
 }
 
 // WithReconnectConfig sets the reconnection configuration for the client
@@ -102,11 +182,22 @@ func (c *Client) Connect(ctx context.Context) error {
 		return err
 	}
 
-	c.conn = conn
-	c.isAuthenticated = false
-	c.receiveCtx, c.receiveCancel = context.WithCancel(context.Background())
+	c.setConn(conn)
+	c.isAuthenticated.Store(false)
+	c.closed.Store(false)
+	metrics.HassConnectionStatus.Set(0)
 
-	go c.receive()
+	receiveCtx, receiveCancel := context.WithCancel(context.Background())
+	c.connMu.Lock()
+	c.receiveCtx = receiveCtx
+	c.receiveCancel = receiveCancel
+	c.connMu.Unlock()
+
+	c.reconnectMu.Lock()
+	c.authCh = make(chan error, 1)
+	c.reconnectMu.Unlock()
+
+	go c.receive(receiveCtx, conn)
 
 	return nil
 }
@@ -193,9 +284,15 @@ func (c *Client) startSubscription(ctx context.Context, eventType EventType, out
 		return fmt.Errorf("failed to marshal subscribe events message: %w", err)
 	}
 
-	if err := c.conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+	conn := c.getConn()
+	if conn == nil {
 		c.activeReceiversMtx.Unlock()
-		return fmt.Errorf("failed to send message to Home Assistant: %w", err)
+		return fmt.Errorf("not connected to Home Assistant")
+	}
+
+	if err := conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+		c.activeReceiversMtx.Unlock()
+		return fmt.Errorf("failed to send subscribe events message to Home Assistant: %w", err)
 	}
 
 	if c.activeReceivers == nil {
@@ -207,7 +304,7 @@ func (c *Client) startSubscription(ctx context.Context, eventType EventType, out
 	}
 
 	// Create a channel to receive all message types
-	resultChan := make(chan interface{})
+	resultChan := make(chan interface{}, 64)
 	c.activeReceivers[receiverNum] = resultChan
 	c.activeReceiversMtx.Unlock()
 
@@ -305,9 +402,15 @@ func (c *Client) GetStates(ctx context.Context) ([]State, error) {
 		return nil, fmt.Errorf("failed to marshal get states message: %w", err)
 	}
 
-	if err := c.conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+	conn := c.getConn()
+	if conn == nil {
 		c.activeReceiversMtx.Unlock()
-		return nil, fmt.Errorf("failed to send message to Home Assistant: %w", err)
+		return nil, fmt.Errorf("not connected to Home Assistant")
+	}
+
+	if err := conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+		c.activeReceiversMtx.Unlock()
+		return nil, fmt.Errorf("failed to send get states message to Home Assistant: %w", err)
 	}
 
 	if c.activeReceivers == nil {
@@ -319,7 +422,7 @@ func (c *Client) GetStates(ctx context.Context) ([]State, error) {
 	}
 
 	// Create a channel to receive the result
-	resultChan := make(chan interface{})
+	resultChan := make(chan interface{}, 1)
 	c.activeReceivers[receiverNum] = resultChan
 	c.activeReceiversMtx.Unlock()
 
@@ -379,60 +482,84 @@ func (c *Client) closeReceiver(receiverNum int) {
 
 // reconnect handles reconnection to Home Assistant with exponential backoff
 func (c *Client) reconnect(ctx context.Context) {
+	if c.closed.Load() {
+		return
+	}
+
 	c.reconnectMu.Lock()
 	if c.isReconnecting {
+		// A connection closed while a previous reconnection is still in progress.
+		// Make sure the reconnect loop runs again once the current attempt completes.
+		c.reconnectPending = true
 		c.reconnectMu.Unlock()
 		return
 	}
 	c.isReconnecting = true
+	c.reconnectPending = false
 	c.reconnectMu.Unlock()
 
 	go func() {
-		defer func() {
+		for {
+			c.reconnectOnce(ctx)
+
 			c.reconnectMu.Lock()
+			if c.reconnectPending {
+				c.reconnectPending = false
+				c.reconnectMu.Unlock()
+				continue
+			}
 			c.isReconnecting = false
 			c.reconnectMu.Unlock()
-		}()
+			return
+		}
+	}()
+}
 
-		// Close the current connection gracefully
-		if c.conn != nil {
-			_ = c.conn.Close()
+func (c *Client) reconnectOnce(ctx context.Context) {
+	if c.closed.Load() {
+		return
+	}
+
+	// Close the current connection gracefully
+	if oldConn := c.takeConn(nil); oldConn != nil {
+		_ = oldConn.Close()
+	}
+
+	// Make a copy of subscriptions to restore after reconnection
+	c.reconnectMu.Lock()
+	subscriptions := make([]subscriptionInfo, len(c.subscriptions))
+	copy(subscriptions, c.subscriptions)
+	c.reconnectMu.Unlock()
+
+	// Attempt to reconnect with exponential backoff
+	interval := c.reconnectInterval
+	for {
+		if c.closed.Load() {
+			return
 		}
 
-		// Make a copy of subscriptions to restore after reconnection
-		c.reconnectMu.Lock()
-		subscriptions := make([]subscriptionInfo, len(c.subscriptions))
-		copy(subscriptions, c.subscriptions)
-		c.reconnectMu.Unlock()
+		select {
+		case <-ctx.Done():
+			log.Info().Msg("Context canceled, stopping reconnection attempts")
+			return
+		default:
+			log.Info().Dur("interval", interval).Msg("Attempting to reconnect to Home Assistant")
+			metrics.HassReconnectTotal.Inc()
 
-		// Attempt to reconnect with exponential backoff
-		interval := c.reconnectInterval
-		for {
-			select {
-			case <-ctx.Done():
-				log.Info().Msg("Context canceled, stopping reconnection attempts")
-				return
-			default:
-				log.Info().Dur("interval", interval).Msg("Attempting to reconnect to Home Assistant")
-
-				if err := c.Connect(ctx); err != nil {
-					log.Error().Err(err).Dur("interval", interval).Msg("Failed to reconnect to Home Assistant")
-
-					// Wait and increase backoff interval
-					time.Sleep(interval)
-					interval = time.Duration(float64(interval) * c.reconnectBackoffFactor)
-					if interval > c.maxReconnectInterval {
-						interval = c.maxReconnectInterval
-					}
-					continue
-				}
-
+			err := c.Connect(ctx)
+			if err == nil {
 				// Wait for authentication
-				if err := c.WaitAuthenticated(ctx); err != nil {
-					log.Error().Err(err).Msg("Failed to authenticate after reconnection")
-					continue
-				}
+				err = c.WaitAuthenticated(ctx)
+			}
 
+			if err != nil {
+				log.Error().Err(err).Dur("interval", interval).Msg("Failed to reconnect to Home Assistant")
+
+				// Drop the failed connection, if any, without letting its receive loop trigger another reconnect.
+				if failedConn := c.takeConn(nil); failedConn != nil {
+					_ = failedConn.Close()
+				}
+			} else {
 				log.Info().Msg("Successfully reconnected to Home Assistant")
 
 				// Restore subscriptions using the same output channels
@@ -455,27 +582,53 @@ func (c *Client) reconnect(ctx context.Context) {
 
 				return
 			}
+
+			// Wait and increase backoff interval
+			time.Sleep(interval)
+			interval = time.Duration(float64(interval) * c.reconnectBackoffFactor)
+			if interval > c.maxReconnectInterval {
+				interval = c.maxReconnectInterval
+			}
 		}
-	}()
+	}
 }
 
-func (c *Client) receive() {
+func (c *Client) receive(ctx context.Context, conn *websocket.Conn) {
 	for {
 		select {
-		case <-c.receiveCtx.Done():
+		case <-ctx.Done():
 			log.Debug().Msg("Closing Home Assistant websocket receive message loop")
 			return
 		default:
-			_, payload, err := c.conn.ReadMessage()
+			_, payload, err := conn.ReadMessage()
 			if err != nil {
-				if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
-					log.Info().Msg("Home Assistant websocket connection closed")
-					// Try to reconnect when connection is closed
-					c.reconnect(context.Background())
+				wasAuthenticated := c.isAuthenticated.Swap(false)
+				metrics.HassConnectionStatus.Set(0)
+
+				if c.closed.Load() {
 					return
 				}
 
-				// For other errors, still attempt to reconnect
+				// Ignore errors from connections that were already replaced or closed intentionally.
+				if c.takeConn(conn) == nil {
+					return
+				}
+
+				if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+					log.Info().Msg("Home Assistant websocket connection closed")
+				} else {
+					log.Warn().Err(err).Msg("Home Assistant websocket connection error")
+				}
+
+				c.signalAuth(fmt.Errorf("connection closed before authentication: %w", err))
+
+				// If this failed during an authentication attempt owned by the reconnect loop,
+				// let that loop retry with backoff instead of scheduling a duplicate reconnect.
+				if !wasAuthenticated && c.reconnecting() {
+					return
+				}
+
+				// Try to reconnect when connection is closed
 				c.reconnect(context.Background())
 				return
 			}
@@ -490,11 +643,17 @@ func (c *Client) receive() {
 			// Handle different message types
 			switch m := msg.(type) {
 			case AuthRequiredMessage:
-				c.authenticate()
+				c.authenticate(conn)
 			case AuthOKMessage:
-				c.isAuthenticated = true
+				c.isAuthenticated.Store(true)
+				c.lastConnectedAt.Store(time.Now().UnixNano())
+				metrics.HassConnectionStatus.Set(1)
+				c.signalAuth(nil)
 				log.Info().Str("version", m.Version).Msg("Authenticated with Home Assistant")
 			case AuthInvalidMessage:
+				c.isAuthenticated.Store(false)
+				metrics.HassConnectionStatus.Set(0)
+				c.signalAuth(fmt.Errorf("authentication failed: %s", m.Message))
 				log.Error().Str("message", m.Message).Msg("Failed to authenticate with Home Assistant")
 			case *EventMessage, ResultMessage:
 				c.handleMessage(m)
@@ -524,22 +683,34 @@ func (c *Client) handleMessage(msg interface{}) {
 	}
 
 	c.activeReceiversMtx.Lock()
-	defer c.activeReceiversMtx.Unlock()
+	receiver := c.activeReceivers[id]
+	c.activeReceiversMtx.Unlock()
 
-	if c.activeReceivers == nil || c.activeReceivers[id] == nil {
+	if receiver == nil {
 		log.Warn().Int("id", id).Interface("message", msg).Msg("Received message from Home Assistant with an unknown ID")
 		return
 	}
 
-	c.activeReceivers[id] <- msg
+	// Never block the websocket receive loop on a slow consumer; drop the message
+	// instead so connection close events are still processed.
+	select {
+	case receiver <- msg:
+	default:
+		log.Warn().Int("id", id).Str("type", fmt.Sprintf("%T", msg)).Msg("Dropping message from Home Assistant: receiver is not keeping up")
+	}
 }
 
 func (c *Client) Close() error {
 	log.Info().Msg("Closing Home Assistant websocket connection")
 
+	c.closed.Store(true)
+
 	// Cancel the receive context to stop the message loop
-	if c.receiveCancel != nil {
-		c.receiveCancel()
+	c.connMu.Lock()
+	receiveCancel := c.receiveCancel
+	c.connMu.Unlock()
+	if receiveCancel != nil {
+		receiveCancel()
 	}
 
 	// Close all subscription output channels
@@ -550,16 +721,19 @@ func (c *Client) Close() error {
 	c.subscriptions = nil
 	c.reconnectMu.Unlock()
 
+	c.isAuthenticated.Store(false)
+	metrics.HassConnectionStatus.Set(0)
+
 	// Close the WebSocket connection
-	if c.conn != nil {
-		return c.conn.Close()
+	if conn := c.takeConn(nil); conn != nil {
+		return conn.Close()
 	}
 
 	return nil
 }
 
-func (c *Client) authenticate() {
-	if c.isAuthenticated {
+func (c *Client) authenticate(conn *websocket.Conn) {
+	if c.isAuthenticated.Load() {
 		log.Warn().Msg("Received auth_required message from Home Assistant while already authenticated")
 	}
 
@@ -579,8 +753,9 @@ func (c *Client) authenticate() {
 		return
 	}
 
-	if err := c.conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+	if err := conn.WriteMessage(websocket.TextMessage, payload); err != nil {
 		log.Err(err).Msg("Failed to send auth message to Home Assistant")
+		c.signalAuth(fmt.Errorf("failed to send auth message: %w", err))
 		return
 	}
 }

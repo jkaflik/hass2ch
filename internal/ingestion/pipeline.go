@@ -33,8 +33,7 @@ func NewPipeline(chClient *clickhouse.Client, hassClient *hass.Client, database 
 func (p *Pipeline) Run(ctx context.Context) error {
 	log.Info().Msg("starting pipeline")
 
-	// Set connection status metrics
-	metrics.HassConnectionStatus.Set(1)
+	// Set clickhouse connection status metric (HA status is maintained by the client)
 	metrics.CHConnectionStatus.Set(1)
 
 	p.tableExists = make(map[string]bool)

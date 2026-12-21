@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Potential data loss during ClickHouse outages
 - Connection handling for Home Assistant
+- Reconnect no longer wedges when a connection closes before authentication completes; retries resume with backoff
+- `/health` now reports unhealthy when Home Assistant stays disconnected, so Kubernetes restarts a stuck pod
+- Home Assistant connection status metric is updated on disconnect, and websocket receive loop no longer blocks on a slow consumer
 
 ## [0.1.0] - 2023-06-01
 

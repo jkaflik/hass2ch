@@ -133,22 +133,22 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 
+	c, err := hassClient(ctx)
+	if err != nil {
+		log.Err(err).Msg("Failed to create Home Assistant client")
+		return
+	}
+
 	// Start metrics server if enabled
 	var metricsServer *metrics.Server
 	if *enableMetrics {
-		metricsServer = metrics.NewServer(*metricsAddr)
+		metricsServer = metrics.NewServer(*metricsAddr, c.IsHealthy)
 		go func() {
 			if startErr := metricsServer.Start(); startErr != nil {
 				log.Error().Err(startErr).Msg("Failed to start metrics server")
 			}
 		}()
 		log.Info().Str("addr", *metricsAddr).Msg("Started metrics server")
-	}
-
-	c, err := hassClient(ctx)
-	if err != nil {
-		log.Err(err).Msg("Failed to create Home Assistant client")
-		return
 	}
 
 	switch args[0] {

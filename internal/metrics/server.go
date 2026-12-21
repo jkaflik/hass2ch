@@ -10,18 +10,23 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// Server represents an HTTP server for exposing Prometheus metrics
+// Server represents an HTTP server for exposing Prometheus metrics.
 type Server struct {
 	httpServer *http.Server
 }
 
-// NewServer creates a new metrics server that will listen on the given address
-func NewServer(addr string) *Server {
+// NewServer creates a new metrics server that will listen on the given address.
+// healthCheck is evaluated by the /health endpoint; nil means always healthy.
+func NewServer(addr string, healthCheck func() bool) *Server {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
 
-	// Add a simple healthcheck endpoint
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		if healthCheck != nil && !healthCheck() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("not connected to Home Assistant"))
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("OK"))
 	})
