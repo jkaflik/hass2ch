@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `backfill` command and optional Helm Job to restore missing ClickHouse rows from the Home Assistant recorder PostgreSQL database
 - Prometheus metrics endpoint for observability
 - Comprehensive metrics for pipeline monitoring
 - Helm chart for Kubernetes deployment

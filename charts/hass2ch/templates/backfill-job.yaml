@@ -1,0 +1,92 @@
+{{- if .Values.backfill.enabled }}
+{{- $hashInput := printf "%s|%s|%s|%s|%s|%s" (default "" .Values.backfill.from) (default "" .Values.backfill.to) (default "" .Values.backfill.runID) (toString .Values.backfill.dryRun) (default "" .Values.backfill.window) (toString .Values.backfill.batchSize) }}
+{{- $hash := sha256sum $hashInput | trunc 8 }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ printf "%s-backfill-%s" (include "hass2ch.fullname" .) $hash | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "hass2ch.labels" . | nindent 4 }}
+spec:
+  backoffLimit: {{ .Values.backfill.backoffLimit }}
+  {{- if .Values.backfill.activeDeadlineSeconds }}
+  activeDeadlineSeconds: {{ .Values.backfill.activeDeadlineSeconds }}
+  {{- end }}
+  {{- if .Values.backfill.ttlSecondsAfterFinished }}
+  ttlSecondsAfterFinished: {{ .Values.backfill.ttlSecondsAfterFinished }}
+  {{- end }}
+  template:
+    metadata:
+      labels:
+        {{- include "hass2ch.selectorLabels" . | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "hass2ch.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: backfill
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --log-level={{ .Values.config.logLevel }}
+            - --clickhouse-url={{ .Values.clickhouse.url }}
+            - --clickhouse-database={{ .Values.clickhouse.database }}
+            - --clickhouse-username={{ .Values.clickhouse.username }}
+            {{- if .Values.clickhouse.password }}
+            - --clickhouse-password={{ .Values.clickhouse.password }}
+            {{- end }}
+            - --clickhouse-max-retries={{ .Values.config.clickhouse.maxRetries }}
+            - --clickhouse-initial-interval={{ .Values.config.clickhouse.initialInterval }}
+            - --clickhouse-max-interval={{ .Values.config.clickhouse.maxInterval }}
+            - --clickhouse-timeout={{ .Values.config.clickhouse.timeout }}
+            - --from={{ .Values.backfill.from }}
+            - --to={{ .Values.backfill.to }}
+            - --window={{ .Values.backfill.window }}
+            - --batch-size={{ .Values.backfill.batchSize }}
+            - --dry-run={{ .Values.backfill.dryRun }}
+            {{- if .Values.backfill.runID }}
+            - --run-id={{ .Values.backfill.runID }}
+            {{- end }}
+            {{- if .Values.backfill.maxWindows }}
+            - --max-windows={{ .Values.backfill.maxWindows }}
+            {{- end }}
+            - backfill
+          env:
+            {{- if not .Values.clickhouse.password }}
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  {{- if eq .Values.secret.mode "existing" }}
+                  name: {{ .Values.secret.existingSecretName }}
+                  {{- else }}
+                  name: {{ include "hass2ch.fullname" . }}
+                  {{- end }}
+                  key: {{ .Values.secret.clickhousePasswordKey }}
+            {{- end }}
+            - name: RECORDER_DB_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "backfill.recorderSecret.name is required when backfill.enabled is true" .Values.backfill.recorderSecret.name }}
+                  key: {{ required "backfill.recorderSecret.key is required when backfill.enabled is true" .Values.backfill.recorderSecret.key }}
+          resources:
+            {{- toYaml .Values.backfill.resources | nindent 12 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

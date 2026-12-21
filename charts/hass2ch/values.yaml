@@ -107,6 +107,37 @@ service:
 # Pod annotations
 podAnnotations: {}
 
+# One-off recorder backfill job (enable temporarily through GitOps)
+backfill:
+  enabled: false
+  # Only compute and report rows without inserting into ClickHouse
+  dryRun: true
+  # Approximate outage bounds (RFC3339). They must point inside the missing period;
+  # the exact gap boundaries are detected from ClickHouse.
+  from: ""
+  to: ""
+  # Time window processed per batch
+  window: "1h"
+  # Maximum rows per ClickHouse insert
+  batchSize: 50000
+  # Optional fixed run ID for resuming; defaults to a value derived from the detected gap
+  runID: ""
+  # Optional limit of processed time windows (0 = all); useful for a smoke test
+  maxWindows: 0
+  backoffLimit: 0
+  activeDeadlineSeconds: 7200
+  # Secret containing the Home Assistant recorder PostgreSQL connection URI
+  recorderSecret:
+    name: "home-assistant-pg-app"
+    key: "uri"
+  resources:
+    limits:
+      cpu: 500m
+      memory: 512Mi
+    requests:
+      cpu: 100m
+      memory: 128Mi
+
 # Service account
 serviceAccount:
   create: true

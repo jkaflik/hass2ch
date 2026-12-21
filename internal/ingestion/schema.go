@@ -47,26 +47,40 @@ func resolveStateChangeDestination(event *hass.EventMessage) (*insert, error) {
 		return nil, errors.New("event.data.entity_id is missing")
 	}
 
-	if data.OldState == nil {
-		return nil, errors.New("event.data.old_state is missing")
-	}
-
-	if data.NewState == nil {
-		return nil, errors.New("event.data.new_state is missing")
-	}
-
-	domain := extractDomainFromState(event.Event.Data.NewState)
-
-	input, err := resolveStateChangeInput(domain, data.OldState, data.NewState)
+	tableName, input, err := BuildStateChange(data.OldState, data.NewState)
 	if err != nil {
 		return nil, err
 	}
 
 	return &insert{
 		Database:  "hass", // Default database, will be overridden in pipeline if needed
-		TableName: domain,
+		TableName: tableName,
 		Input:     input,
 	}, nil
+}
+
+// BuildStateChange resolves a state change from an old/new state pair into the
+// destination domain table and the ClickHouse row to insert.
+func BuildStateChange(oldState, newState *hass.State) (string, *StateChange, error) {
+	if oldState == nil {
+		return "", nil, errors.New("event.data.old_state is missing")
+	}
+
+	if newState == nil {
+		return "", nil, errors.New("event.data.new_state is missing")
+	}
+
+	if newState.EntityID == "" {
+		return "", nil, errors.New("event.data.new_state.entity_id is missing")
+	}
+
+	domain := extractDomainFromState(newState)
+	input, err := resolveStateChangeInput(domain, oldState, newState)
+	if err != nil {
+		return "", nil, err
+	}
+
+	return domain, input, nil
 }
 
 func resolveStateChangeInput(domain string, oldState, newState *hass.State) (*StateChange, error) {
@@ -170,6 +184,17 @@ type insert struct {
 func createStateChangeTable(ctx context.Context, client *clickhouse.Client, database, tableName, stateType string) error {
 	query := fmt.Sprintf(stateChangeDDL, database, tableName, stateType, stateType)
 	return client.Execute(ctx, query, nil)
+}
+
+// EnsureStateChangeTable creates the ClickHouse domain table if it does not exist.
+func EnsureStateChangeTable(ctx context.Context, client *clickhouse.Client, database, tableName string) error {
+	return createStateChangeTable(ctx, client, database, tableName, StateChangeType(tableName))
+}
+
+// StateChangeType returns the ClickHouse column type used for state and old_state
+// in the given routed domain table.
+func StateChangeType(tableName string) string {
+	return resolveStateChangeType(tableName)
 }
 
 func normalizeBooleanValue(value string) any {

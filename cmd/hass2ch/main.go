@@ -14,6 +14,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/jkaflik/hass2ch/hass"
+	"github.com/jkaflik/hass2ch/internal/backfill"
 	"github.com/jkaflik/hass2ch/internal/ingestion"
 	"github.com/jkaflik/hass2ch/internal/metrics"
 	"github.com/jkaflik/hass2ch/pkg/clickhouse"
@@ -42,7 +43,91 @@ var (
 	// Metrics server
 	metricsAddr   = flag.String("metrics-addr", ":9090", "Address to expose Prometheus metrics on")
 	enableMetrics = flag.Bool("enable-metrics", true, "Enable Prometheus metrics server")
+
+	// Recorder backfill
+	backfillRecorderURL = flag.String("recorder-url", "", "Home Assistant recorder PostgreSQL URL. It can also be set via RECORDER_DB_URL environment variable")
+	backfillFrom        = flag.String("from", "", "Approximate start of the missing ClickHouse period (RFC3339, must be inside the outage)")
+	backfillTo          = flag.String("to", "", "Approximate end of the missing ClickHouse period (RFC3339, must be inside the outage)")
+	backfillDryRun      = flag.Bool("dry-run", true, "Only compute and report rows to backfill without inserting into ClickHouse")
+	backfillWindow      = flag.Duration("window", time.Hour, "Time window processed per batch")
+	backfillBatchSize   = flag.Int("batch-size", 50000, "Maximum rows per ClickHouse insert")
+	backfillRunID       = flag.String("run-id", "", "Backfill progress run ID (defaults to derived gap and window)")
+	backfillMaxWindows  = flag.Int("max-windows", 0, "Maximum number of time windows to process (0 = all)")
 )
+
+func newClickHouseClient() (*clickhouse.Client, error) {
+	httpClient := &http.Client{
+		Timeout: *chTimeout,
+	}
+
+	retryConfig := clickhouse.RetryConfig{
+		MaxRetries:          *chMaxRetries,
+		InitialInterval:     *chInitialInterval,
+		MaxInterval:         *chMaxInterval,
+		Multiplier:          2.0,
+		RandomizationFactor: 0.5,
+	}
+
+	password := *chPassword
+	if password == "" {
+		password = os.Getenv("CLICKHOUSE_PASSWORD")
+	}
+
+	chClient, err := clickhouse.NewClient(
+		*chURL,
+		*chUsername,
+		password,
+		clickhouse.WithHTTPClient(httpClient),
+		clickhouse.WithRetryConfig(retryConfig),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	log.Info().
+		Int("max_retries", *chMaxRetries).
+		Dur("initial_interval", *chInitialInterval).
+		Dur("max_interval", *chMaxInterval).
+		Msg("Configured ClickHouse client with retry capabilities")
+
+	return chClient, nil
+}
+
+func runBackfill(ctx context.Context) error {
+	recorderURL := *backfillRecorderURL
+	if recorderURL == "" {
+		recorderURL = os.Getenv("RECORDER_DB_URL")
+	}
+	if recorderURL == "" {
+		return fmt.Errorf("recorder URL is required (use --recorder-url or RECORDER_DB_URL)")
+	}
+
+	from, err := time.Parse(time.RFC3339, *backfillFrom)
+	if err != nil {
+		return fmt.Errorf("invalid --from (expected RFC3339): %w", err)
+	}
+	to, err := time.Parse(time.RFC3339, *backfillTo)
+	if err != nil {
+		return fmt.Errorf("invalid --to (expected RFC3339): %w", err)
+	}
+
+	chClient, err := newClickHouseClient()
+	if err != nil {
+		return fmt.Errorf("failed to create ClickHouse client: %w", err)
+	}
+
+	return backfill.Run(ctx, chClient, backfill.Options{
+		RecorderURL: recorderURL,
+		Database:    *chDatabase,
+		From:        from,
+		To:          to,
+		Window:      *backfillWindow,
+		BatchSize:   *backfillBatchSize,
+		DryRun:      *backfillDryRun,
+		RunID:       *backfillRunID,
+		MaxWindows:  *backfillMaxWindows,
+	})
+}
 
 func hassClient(ctx context.Context) (*hass.Client, error) {
 	schema := "ws"
@@ -127,11 +212,19 @@ func main() {
 		fmt.Println("  help     Show this help message")
 		fmt.Println("  dump     Dump events to stdout")
 		fmt.Println("  pipeline Run the ingestion pipeline (Home Assistant to ClickHouse)")
+		fmt.Println("  backfill Backfill missing ClickHouse rows from the Home Assistant recorder")
 		return
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
+
+	if args[0] == "backfill" {
+		if err := runBackfill(ctx); err != nil {
+			log.Fatal().Err(err).Msg("Backfill failed")
+		}
+		return
+	}
 
 	c, err := hassClient(ctx)
 	if err != nil {
@@ -155,42 +248,11 @@ func main() {
 	case "dump":
 		dumpEvents(ctx, c)
 	case "pipeline":
-		// Create custom HTTP client with timeout
-		httpClient := &http.Client{
-			Timeout: *chTimeout,
-		}
-
-		// Configure retry settings
-		retryConfig := clickhouse.RetryConfig{
-			MaxRetries:          *chMaxRetries,
-			InitialInterval:     *chInitialInterval,
-			MaxInterval:         *chMaxInterval,
-			Multiplier:          2.0,
-			RandomizationFactor: 0.5,
-		}
-
-		if *chPassword == "" && os.Getenv("CLICKHOUSE_PASSWORD") != "" {
-			*chPassword = os.Getenv("CLICKHOUSE_PASSWORD")
-		}
-
-		// Create ClickHouse client with retry capabilities
-		chClient, err := clickhouse.NewClient(
-			*chURL,
-			*chUsername,
-			*chPassword,
-			clickhouse.WithHTTPClient(httpClient),
-			clickhouse.WithRetryConfig(retryConfig),
-		)
+		chClient, err := newClickHouseClient()
 		if err != nil {
 			log.Fatal().Err(err).Msg("Failed to create ClickHouse client")
 			return
 		}
-
-		log.Info().
-			Int("max_retries", *chMaxRetries).
-			Dur("initial_interval", *chInitialInterval).
-			Dur("max_interval", *chMaxInterval).
-			Msg("Configured ClickHouse client with retry capabilities")
 
 		// Create and run the pipeline
 		pipeline := ingestion.NewPipeline(chClient, c, *chDatabase)

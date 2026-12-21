@@ -158,7 +158,80 @@ func (c *Client) Execute(ctx context.Context, query string, r io.Reader) error {
 		}
 	}
 
-	// Convert retry config to generic retry config
+	retryConfig, callbacks := c.retrySettings()
+
+	return retry.DoWithCallbacks(ctx, func() error {
+		var bodyReader = r
+
+		// If we have a buffer, create a new reader for each retry
+		if buf != nil {
+			bodyReader = bytes.NewReader(buf)
+		}
+
+		resp, err := c.doRequest(ctx, query, bodyReader)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+
+		// Check for HTTP errors
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			return fmt.Errorf("query execution failed with status %d: %s", resp.StatusCode, string(body))
+		}
+
+		return nil
+	}, isRetryableError, retryConfig, callbacks)
+}
+
+// Query executes a read-only SQL query on ClickHouse and returns the raw response body.
+func (c *Client) Query(ctx context.Context, query string) (string, error) {
+	retryConfig, callbacks := c.retrySettings()
+
+	var result string
+	err := retry.DoWithCallbacks(ctx, func() error {
+		resp, err := c.doRequest(ctx, query, nil)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return fmt.Errorf("failed to read query response: %w", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("query execution failed with status %d: %s", resp.StatusCode, string(body))
+		}
+		result = string(body)
+		return nil
+	}, isRetryableError, retryConfig, callbacks)
+
+	return result, err
+}
+
+func (c *Client) doRequest(ctx context.Context, query string, body io.Reader) (*http.Response, error) {
+	uri := c.url
+	queryParams := uri.Query()
+	queryParams.Set("query", query)
+	uri.RawQuery = queryParams.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uri.String(), body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	req.Header.Set("User-Agent", "hass2ch")
+	req.SetBasicAuth(c.username, c.password)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to execute query: %w", err)
+	}
+	return resp, nil
+}
+
+func (c *Client) retrySettings() (retry.Config, retry.Callbacks) {
 	retryConfig := retry.Config{
 		MaxRetries:          c.retryConf.MaxRetries,
 		InitialInterval:     c.retryConf.InitialInterval,
@@ -167,7 +240,6 @@ func (c *Client) Execute(ctx context.Context, query string, r io.Reader) error {
 		RandomizationFactor: c.retryConf.RandomizationFactor,
 	}
 
-	// Define retry callbacks for metrics
 	callbacks := retry.Callbacks{
 		OnRetryAttempt: func(attempt int, err error, nextBackoff time.Duration) {
 			metrics.CHRetryAttempts.Inc()
@@ -191,42 +263,5 @@ func (c *Client) Execute(ctx context.Context, query string, r io.Reader) error {
 		},
 	}
 
-	return retry.DoWithCallbacks(ctx, func() error {
-		var bodyReader = r
-
-		// If we have a buffer, create a new reader for each retry
-		if buf != nil {
-			bodyReader = bytes.NewReader(buf)
-		}
-
-		// Build the URL with the query parameter
-		uri := c.url
-		queryParams := uri.Query()
-		queryParams.Set("query", query)
-		uri.RawQuery = queryParams.Encode()
-
-		// Create a new request for each retry
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, uri.String(), bodyReader)
-		if err != nil {
-			return fmt.Errorf("failed to create request: %w", err)
-		}
-
-		req.Header.Set("User-Agent", "hass2ch")
-		req.SetBasicAuth(c.username, c.password)
-
-		// Execute the query
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			return fmt.Errorf("failed to execute query: %w", err)
-		}
-		defer resp.Body.Close()
-
-		// Check for HTTP errors
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
-			return fmt.Errorf("query execution failed with status %d: %s", resp.StatusCode, string(body))
-		}
-
-		return nil
-	}, isRetryableError, retryConfig, callbacks)
+	return retryConfig, callbacks
 }
